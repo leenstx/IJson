@@ -6,10 +6,12 @@ use std::time::Duration;
 pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) const PLATFORM_ASSET_NAMES: &[&str] = &["IJson-arm64-macos.app.zip", "IJson-arm64-macos.dmg"];
+pub(crate) const PLATFORM_ASSET_NAMES: &[&str] =
+    &["IJson-arm64-macos.app.zip", "IJson-arm64-macos.dmg"];
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-pub(crate) const PLATFORM_ASSET_NAMES: &[&str] = &["IJson-x64-macos.app.zip", "IJson-x64-macos.dmg"];
+pub(crate) const PLATFORM_ASSET_NAMES: &[&str] =
+    &["IJson-x64-macos.app.zip", "IJson-x64-macos.dmg"];
 
 #[cfg(target_os = "windows")]
 pub(crate) const PLATFORM_ASSET_NAMES: &[&str] = &["IJson-x64-windows.zip"];
@@ -62,6 +64,10 @@ struct UpdaterInner {
     is_downloading: bool,
 }
 
+fn lock_inner(arc: &Mutex<UpdaterInner>) -> std::sync::MutexGuard<'_, UpdaterInner> {
+    arc.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Updater {
     pub(crate) fn new() -> Self {
         Self {
@@ -74,7 +80,7 @@ impl Updater {
     }
 
     pub(crate) fn status(&self) -> UpdateStatus {
-        self.inner.lock().unwrap().status.clone()
+        lock_inner(&self.inner).status.clone()
     }
 
     pub(crate) fn has_update(&self) -> bool {
@@ -89,11 +95,16 @@ impl Updater {
 
     pub(crate) fn check(&self, ctx: egui::Context, force: bool) {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_inner(&self.inner);
             if inner.is_checking || inner.is_downloading {
                 return;
             }
-            if !force && matches!(inner.status, UpdateStatus::Available(_) | UpdateStatus::Downloaded { .. }) {
+            if !force
+                && matches!(
+                    inner.status,
+                    UpdateStatus::Available(_) | UpdateStatus::Downloaded { .. }
+                )
+            {
                 return;
             }
             inner.is_checking = true;
@@ -104,7 +115,7 @@ impl Updater {
         let inner_clone = Arc::clone(&self.inner);
         std::thread::spawn(move || {
             let res = fetch_latest_release();
-            let mut inner = inner_clone.lock().unwrap();
+            let mut inner = lock_inner(&inner_clone);
             inner.is_checking = false;
             match res {
                 Ok(info) => {
@@ -126,14 +137,15 @@ impl Updater {
         let download_url = match &release.download_url {
             Some(u) => u.clone(),
             None => {
-                let mut inner = self.inner.lock().unwrap();
-                inner.status = UpdateStatus::Error("No download URL found for this release".to_string());
+                let mut inner = lock_inner(&self.inner);
+                inner.status =
+                    UpdateStatus::Error("No download URL found for this release".to_string());
                 return;
             }
         };
 
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_inner(&self.inner);
             if inner.is_downloading {
                 return;
             }
@@ -150,7 +162,7 @@ impl Updater {
         let inner_clone = Arc::clone(&self.inner);
         std::thread::spawn(move || {
             let res = download_file(&download_url, &release, &ctx, &inner_clone);
-            let mut inner = inner_clone.lock().unwrap();
+            let mut inner = lock_inner(&inner_clone);
             inner.is_downloading = false;
             match res {
                 Ok(path) => {
@@ -162,7 +174,7 @@ impl Updater {
                         ctx.request_repaint();
 
                         if let Err(err) = install_and_restart(&path) {
-                            let mut inner = inner_clone.lock().unwrap();
+                            let mut inner = lock_inner(&inner_clone);
                             inner.status = UpdateStatus::Downloaded {
                                 version: release.version.clone(),
                                 file_path: path,
@@ -205,11 +217,20 @@ impl Updater {
 }
 
 pub(crate) fn parse_version(s: &str) -> Vec<u64> {
-    let s = s.trim().trim_start_matches(|c| c == 'v' || c == 'V');
-    let core = s.split('-').next().unwrap_or(s);
+    let s = s.trim().trim_start_matches(['v', 'V']);
+    let core = s.split(['-', '+']).next().unwrap_or(s);
     core.split('.')
         .map(|seg| seg.parse::<u64>().unwrap_or(0))
         .collect()
+}
+
+fn parse_prerelease(s: &str) -> Option<&str> {
+    let s = s.trim().trim_start_matches(['v', 'V']);
+    let no_build = s.split('+').next().unwrap_or(s);
+    no_build
+        .split_once('-')
+        .map(|(_, pre)| pre)
+        .filter(|p| !p.is_empty())
 }
 
 pub(crate) fn is_newer(remote: &str, current: &str) -> bool {
@@ -225,7 +246,13 @@ pub(crate) fn is_newer(remote: &str, current: &str) -> bool {
             return false;
         }
     }
-    false
+    // Equal numeric core: stable release > prerelease; otherwise compare prerelease tags.
+    match (parse_prerelease(remote), parse_prerelease(current)) {
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(rp), Some(cp)) => rp > cp,
+        (None, None) => false,
+    }
 }
 
 fn fetch_latest_release() -> Result<ReleaseInfo, String> {
@@ -241,53 +268,66 @@ fn fetch_latest_release() -> Result<ReleaseInfo, String> {
         if let Ok(text) = resp.into_string() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(tag) = v.get("tag_name").and_then(|s| s.as_str()) {
-                let tag = tag.to_string();
-                let version = tag.trim_start_matches(|c| c == 'v' || c == 'V').to_string();
-                let name = v.get("name").and_then(|s| s.as_str()).unwrap_or(&tag).to_string();
-                let body = v.get("body").and_then(|s| s.as_str()).unwrap_or("").to_string();
-                let html_url = v
-                    .get("html_url")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or(&format!("https://github.com/leenstx/IJson/releases/tag/{tag}"))
-                    .to_string();
+                    let tag = tag.to_string();
+                    let version = tag.trim_start_matches(['v', 'V']).to_string();
+                    let name = v
+                        .get("name")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or(&tag)
+                        .to_string();
+                    let body = v
+                        .get("body")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let html_url = v
+                        .get("html_url")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or(&format!(
+                            "https://github.com/leenstx/IJson/releases/tag/{tag}"
+                        ))
+                        .to_string();
 
-                let mut download_url = None;
-                let mut asset_size = None;
-                let mut asset_name = None;
+                    let mut download_url = None;
+                    let mut asset_size = None;
+                    let mut asset_name = None;
 
-                if let Some(assets) = v.get("assets").and_then(|a| a.as_array()) {
-                    'find_asset: for target_name in PLATFORM_ASSET_NAMES {
-                        for a in assets {
-                            if let Some(aname) = a.get("name").and_then(|s| s.as_str()) {
-                                if aname == *target_name {
-                                    asset_name = Some(aname.to_string());
-                                    download_url = a.get("browser_download_url").and_then(|s| s.as_str()).map(str::to_string);
-                                    asset_size = a.get("size").and_then(|n| n.as_u64());
-                                    break 'find_asset;
+                    if let Some(assets) = v.get("assets").and_then(|a| a.as_array()) {
+                        'find_asset: for target_name in PLATFORM_ASSET_NAMES {
+                            for a in assets {
+                                if let Some(aname) = a.get("name").and_then(|s| s.as_str()) {
+                                    if aname == *target_name {
+                                        asset_name = Some(aname.to_string());
+                                        download_url = a
+                                            .get("browser_download_url")
+                                            .and_then(|s| s.as_str())
+                                            .map(str::to_string);
+                                        asset_size = a.get("size").and_then(|n| n.as_u64());
+                                        break 'find_asset;
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                let fallback_name = PLATFORM_ASSET_NAMES.first().copied().unwrap_or("");
-                if download_url.is_none() && !fallback_name.is_empty() {
-                    download_url = Some(format!(
+                    let fallback_name = PLATFORM_ASSET_NAMES.first().copied().unwrap_or("");
+                    if download_url.is_none() && !fallback_name.is_empty() {
+                        download_url = Some(format!(
                         "https://github.com/leenstx/IJson/releases/download/{tag}/{fallback_name}"
                     ));
-                    asset_name = Some(fallback_name.to_string());
-                }
+                        asset_name = Some(fallback_name.to_string());
+                    }
 
-                return Ok(ReleaseInfo {
-                    tag,
-                    version,
-                    name,
-                    body,
-                    html_url,
-                    download_url,
-                    asset_name,
-                    asset_size,
-                });
+                    return Ok(ReleaseInfo {
+                        tag,
+                        version,
+                        name,
+                        body,
+                        html_url,
+                        download_url,
+                        asset_name,
+                        asset_size,
+                    });
                 }
             }
         }
@@ -350,8 +390,9 @@ fn fetch_latest_release() -> Result<ReleaseInfo, String> {
         }
     };
 
-    let tag = tag.ok_or_else(|| "Could not determine latest version tag from GitHub".to_string())?;
-    let version = tag.trim_start_matches(|c| c == 'v' || c == 'V').to_string();
+    let tag =
+        tag.ok_or_else(|| "Could not determine latest version tag from GitHub".to_string())?;
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
     let fallback_name = PLATFORM_ASSET_NAMES.first().copied().unwrap_or("");
     let download_url = if !fallback_name.is_empty() {
         Some(format!(
@@ -368,7 +409,11 @@ fn fetch_latest_release() -> Result<ReleaseInfo, String> {
         body: String::new(),
         html_url: format!("https://github.com/leenstx/IJson/releases/tag/{tag}"),
         download_url,
-        asset_name: if fallback_name.is_empty() { None } else { Some(fallback_name.to_string()) },
+        asset_name: if fallback_name.is_empty() {
+            None
+        } else {
+            Some(fallback_name.to_string())
+        },
         asset_size: None,
     })
 }
@@ -402,7 +447,12 @@ fn download_file(
         .unwrap_or_else(|| format!("IJson-{}-update.bin", release.version));
 
     let dest_dir = download_dest_dir();
-    let dest_path = dest_dir.join(&filename);
+    let safe_name = Path::new(&filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("IJson-update.bin");
+    let dest_path = dest_dir.join(safe_name);
+    let part_path = dest_dir.join(format!("{safe_name}.part"));
 
     let resp = ureq::get(url)
         .set("User-Agent", "IJson-Desktop")
@@ -416,38 +466,61 @@ fn download_file(
         .or(release.asset_size);
 
     let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(&dest_path).map_err(|e| format!("Cannot create file: {e}"))?;
+    let mut file =
+        std::fs::File::create(&part_path).map_err(|e| format!("Cannot create file: {e}"))?;
 
     let mut downloaded: u64 = 0;
     let mut buf = [0u8; 64 * 1024];
     let mut last_repaint = std::time::Instant::now();
 
-    loop {
-        use std::io::Read;
-        let n = reader.read(&mut buf).map_err(|e| format!("Read error: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        use std::io::Write;
-        file.write_all(&buf[..n]).map_err(|e| format!("Write error: {e}"))?;
-        downloaded += n as u64;
+    let write_res: Result<(), String> = (|| {
+        use std::io::{Read, Write};
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Read error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("Write error: {e}"))?;
+            downloaded += n as u64;
 
-        let progress = total_bytes
-            .map(|tot| if tot > 0 { (downloaded as f32 / tot as f32).clamp(0.0, 1.0) } else { 0.0 })
-            .unwrap_or(0.0);
+            let progress = total_bytes
+                .map(|tot| {
+                    if tot > 0 {
+                        (downloaded as f32 / tot as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
 
-        if last_repaint.elapsed() > Duration::from_millis(80) {
-            last_repaint = std::time::Instant::now();
-            let mut inner = inner_arc.lock().unwrap();
-            inner.status = UpdateStatus::Downloading {
-                version: release.version.clone(),
-                downloaded_bytes: downloaded,
-                total_bytes,
-                progress,
-            };
-            ctx.request_repaint();
+            if last_repaint.elapsed() > Duration::from_millis(80) {
+                last_repaint = std::time::Instant::now();
+                let mut inner = lock_inner(inner_arc);
+                inner.status = UpdateStatus::Downloading {
+                    version: release.version.clone(),
+                    downloaded_bytes: downloaded,
+                    total_bytes,
+                    progress,
+                };
+                ctx.request_repaint();
+            }
         }
+        file.flush().map_err(|e| format!("Flush error: {e}"))?;
+        Ok(())
+    })();
+
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(err);
     }
+    std::fs::rename(&part_path, &dest_path).map_err(|e| {
+        let _ = std::fs::remove_file(&part_path);
+        format!("Cannot finalize download: {e}")
+    })?;
 
     Ok(dest_path)
 }
@@ -563,7 +636,8 @@ fn extract_app_bundle(archive_path: &Path, staging_dir: &Path) -> Result<PathBuf
 
 #[cfg(target_os = "macos")]
 pub(crate) fn install_and_restart(downloaded_archive: &Path) -> Result<(), String> {
-    let target_app = current_app_bundle().unwrap_or_else(|| PathBuf::from("/Applications/IJson.app"));
+    let target_app =
+        current_app_bundle().unwrap_or_else(|| PathBuf::from("/Applications/IJson.app"));
 
     let staging_parent = std::env::temp_dir().join(format!("ijson_update_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging_parent);
@@ -630,7 +704,8 @@ rm -f "$0"
 
 #[cfg(target_os = "windows")]
 pub(crate) fn install_and_restart(downloaded_archive: &Path) -> Result<(), String> {
-    let current_exe = std::env::current_exe().map_err(|e| format!("Cannot get current exe: {e}"))?;
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Cannot get current exe: {e}"))?;
     let staging_parent = std::env::temp_dir().join(format!("ijson_update_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging_parent);
     std::fs::create_dir_all(&staging_parent)
@@ -657,14 +732,19 @@ pub(crate) fn install_and_restart(downloaded_archive: &Path) -> Result<(), Strin
     if let Ok(entries) = std::fs::read_dir(&staging_parent) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.file_name().and_then(|s| s.to_str()).map(|s| s.to_lowercase()) == Some("ijson.exe".to_string()) {
+            if p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_lowercase())
+                == Some("ijson.exe".to_string())
+            {
                 new_exe = Some(p);
                 break;
             }
         }
     }
 
-    let new_exe = new_exe.ok_or_else(|| "Could not find IJson.exe in extracted update".to_string())?;
+    let new_exe =
+        new_exe.ok_or_else(|| "Could not find IJson.exe in extracted update".to_string())?;
     let pid = std::process::id();
     let bat_path = staging_parent.join("update_restart.cmd");
 
@@ -691,7 +771,8 @@ exit
         staging_parent = staging_parent.display(),
     );
 
-    std::fs::write(&bat_path, bat_content).map_err(|e| format!("Cannot write batch script: {e}"))?;
+    std::fs::write(&bat_path, bat_content)
+        .map_err(|e| format!("Cannot write batch script: {e}"))?;
 
     std::process::Command::new("cmd")
         .args(["/C", "start", "/min", "", &bat_path.display().to_string()])
@@ -703,7 +784,9 @@ exit
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(crate) fn install_and_restart(downloaded_archive: &Path) -> Result<(), String> {
-    let _ = std::process::Command::new("xdg-open").arg(downloaded_archive).spawn();
+    let _ = std::process::Command::new("xdg-open")
+        .arg(downloaded_archive)
+        .spawn();
     Ok(())
 }
 
@@ -725,7 +808,10 @@ mod tests {
             extract_tag_from_url("https://github.com/leenstx/IJson/releases/tag/v0.1.0?query=1"),
             Some("v0.1.0".to_string())
         );
-        assert_eq!(extract_tag_from_url("https://github.com/leenstx/IJson"), None);
+        assert_eq!(
+            extract_tag_from_url("https://github.com/leenstx/IJson"),
+            None
+        );
     }
 
     #[test]
@@ -733,6 +819,9 @@ mod tests {
         assert!(is_newer("v0.0.14", "0.0.13"));
         assert!(!is_newer("v0.0.13", "0.0.14"));
         assert!(!is_newer("v0.0.14", "0.0.14"));
+        assert!(is_newer("v1.0.0", "1.0.0-beta.1"));
+        assert!(!is_newer("v1.0.0-beta.1", "1.0.0"));
+        assert!(is_newer("v1.0.0-rc.1", "1.0.0-beta.1"));
     }
 
     #[test]

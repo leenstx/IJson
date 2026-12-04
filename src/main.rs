@@ -1,13 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[cfg(test)]
+mod bench;
 mod cache;
 mod compare;
 mod fold;
 mod fonts;
 mod highlight;
-mod icons;
 mod i18n;
+mod icons;
 mod image_preview;
 mod keymap;
 mod model;

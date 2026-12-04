@@ -32,7 +32,7 @@ impl Language {
     }
 
     /// Translate interface labels only. JSON keys, values and user tab names stay untouched.
-    pub(crate) fn text<'a>(self, english: &'a str) -> &'a str {
+    pub(crate) fn text(self, english: &str) -> &str {
         if self == Self::English {
             return english;
         }
@@ -175,6 +175,7 @@ impl Language {
             "Could not update this node" => "无法更新此节点",
             "Syntax Error" => "语法错误",
             "Loading JSON from request..." => "正在从请求加载 JSON…",
+            "Parsing large JSON..." => "正在解析大型 JSON…",
             "Right-click to download" => "右键下载图片",
             "Loading image..." => "正在加载图片…",
             "Failed to load image" => "图片加载失败",
@@ -183,6 +184,19 @@ impl Language {
             "Identical" => "完全一致",
             "Same JSON · formatting / key order differs" => "JSON 内容相同 · 格式或键名顺序不同",
             "Text differences" => "文本差异",
+            "Text Diff" => "文本对比",
+            "JSON Diff" => "结构化对比",
+            "Previous diff" => "上一处差异",
+            "Next diff" => "下一处差异",
+            "Filter path or value…" => "按路径或值筛选…",
+            "No semantic differences" => "无语义差异",
+            "Added" => "新增",
+            "Removed" => "删除",
+            "Modified" => "修改",
+            "Type changed" => "类型变更",
+            "Both sides must be valid JSON for structured diff" => "两侧均需为有效 JSON 才可进行结构化对比",
+            "Click any row to copy its JSONPath" => "点击任意行复制其 JSONPath",
+            "Showing first 5,000 differences" => "仅展示前 5,000 处差异",
             "invalid or incomplete JSON" => "JSON 无效或不完整",
             "Fix the syntax error in the left editor to restore the tree view." => "在左侧编辑区修复语法错误后将自动展示节点树",
             "Fix the syntax error in edit mode to restore the tree view." => "在编辑模式修复语法错误后将自动展示节点树",

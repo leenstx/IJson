@@ -35,7 +35,10 @@ impl Indentation {
     }
 
     pub(crate) fn current(ctx: &egui::Context) -> Self {
-        ctx.data(|data| data.get_temp(egui::Id::new("indentation")).unwrap_or_default())
+        ctx.data(|data| {
+            data.get_temp(egui::Id::new("indentation"))
+                .unwrap_or_default()
+        })
     }
 
     pub(crate) fn apply(self, ctx: &egui::Context) {
@@ -47,12 +50,14 @@ impl Indentation {
     }
 }
 
-pub(crate) fn to_pretty_json(value: &Value, indent: Indentation) -> Result<String, serde_json::Error> {
+pub(crate) fn to_pretty_json(
+    value: &Value,
+    indent: Indentation,
+) -> Result<String, serde_json::Error> {
     if indent == Indentation::Two {
         return serde_json::to_string_pretty(value);
     }
-    let spaces = indent.spaces();
-    let indent_bytes = vec![b' '; spaces];
+    let indent_bytes = vec![b' '; indent.spaces()];
     let mut buf = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(&indent_bytes);
     let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
@@ -68,6 +73,7 @@ pub(crate) enum SortMode {
     Desc,
 }
 
+#[derive(Clone)]
 pub(crate) struct ParseError {
     pub(crate) message: String,
     pub(crate) line: usize,
@@ -103,157 +109,75 @@ pub(crate) enum TreeAction {
     DownloadImage(String),
 }
 
-pub(crate) fn search_recursive(v: &Value, path: &str, query: &str, matches: &mut Vec<String>) {
-    match v {
-        Value::Object(map) => {
-            for (k, val) in map {
-                let child = format!("{}.{}", path, k);
-                if k.to_lowercase().contains(query) {
-                    matches.push(child.clone());
-                }
-                search_recursive(val, &child, query, matches);
+// ---------------------------------------------------------------------------
+// Safe JSONPath formatting, parsing & hierarchy helpers
+// ---------------------------------------------------------------------------
+
+fn is_simple_path_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.starts_with('$')
+        && !key.chars().any(|c| {
+            matches!(c, '.' | '[' | ']' | '\'' | '"' | '\\') || c.is_whitespace() || c.is_control()
+        })
+}
+
+/// Formats a child object key path safely. Simple keys use dot notation (`$.user.name`);
+/// keys containing `.`, `[`, `]`, quotes, whitespace, or leading `$` use `['...']`.
+pub(crate) fn format_child_path(parent: &str, key: &str) -> String {
+    if is_simple_path_key(key) {
+        let mut out = String::with_capacity(parent.len() + 1 + key.len());
+        out.push_str(parent);
+        out.push('.');
+        out.push_str(key);
+        out
+    } else {
+        let mut out = String::with_capacity(parent.len() + key.len() + 4);
+        out.push_str(parent);
+        out.push_str("['");
+        for c in key.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                _ => out.push(c),
             }
         }
-        Value::Array(arr) => {
-            for (i, val) in arr.iter().enumerate() {
-                let child = format!("{}[{}]", path, i);
-                search_recursive(val, &child, query, matches);
-            }
-        }
-        Value::String(s) => {
-            if s.to_lowercase().contains(query) {
-                matches.push(path.to_string());
-            }
-        }
-        Value::Number(n) => {
-            if n.to_string().contains(query) {
-                matches.push(path.to_string());
-            }
-        }
-        Value::Bool(b) => {
-            if b.to_string().contains(query) {
-                matches.push(path.to_string());
-            }
-        }
-        Value::Null => {
-            if "null".contains(query) {
-                matches.push(path.to_string());
-            }
-        }
+        out.push_str("']");
+        out
     }
 }
 
-pub(crate) fn collect_all_expandable_paths(v: &Value, path: &str, set: &mut HashSet<String>) {
-    match v {
-        Value::Object(map) => {
-            set.insert(path.to_string());
-            for (k, v) in map {
-                let child = format!("{}.{}", path, k);
-                collect_all_expandable_paths(v, &child, set);
-            }
-        }
-        Value::Array(arr) => {
-            set.insert(path.to_string());
-            for (i, v) in arr.iter().enumerate() {
-                let child = format!("{}[{}]", path, i);
-                collect_all_expandable_paths(v, &child, set);
-            }
-        }
-        _ => {}
-    }
+pub(crate) fn format_index_path(parent: &str, index: usize) -> String {
+    format!("{parent}[{index}]")
 }
 
-pub(crate) fn collapse_beyond_depth(
-    v: &Value,
-    path: &str,
-    current_depth: usize,
-    target_depth: usize,
-    set: &mut HashSet<String>,
-) {
-    match v {
-        Value::Object(map) => {
-            if current_depth >= target_depth {
-                set.insert(path.to_string());
-            }
-            for (k, v) in map {
-                let child = format!("{}.{}", path, k);
-                collapse_beyond_depth(v, &child, current_depth + 1, target_depth, set);
-            }
-        }
-        Value::Array(arr) => {
-            if current_depth >= target_depth {
-                set.insert(path.to_string());
-            }
-            for (i, v) in arr.iter().enumerate() {
-                let child = format!("{}[{}]", path, i);
-                collapse_beyond_depth(v, &child, current_depth + 1, target_depth, set);
-            }
-        }
-        _ => {}
+/// Returns `true` if `candidate` is `ancestor` itself or a strict descendant of `ancestor`.
+/// Prevents prefix collisions like `$.a` matching `$.ab`.
+pub(crate) fn is_path_descendant(candidate: &str, ancestor: &str) -> bool {
+    if candidate == ancestor {
+        return true;
     }
+    candidate
+        .strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
 }
 
-pub(crate) fn sort_json_value(v: &Value, mode: SortMode) -> Value {
-    match v {
-        Value::Object(map) => {
-            let mut pairs: Vec<(String, Value)> = map
-                .iter()
-                .map(|(k, v)| (k.clone(), sort_json_value(v, mode)))
-                .collect();
-            match mode {
-                SortMode::Asc => pairs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase())),
-                SortMode::Desc => pairs.sort_by(|a, b| b.0.to_lowercase().cmp(&a.0.to_lowercase())),
-                SortMode::None => {}
-            }
-            Value::Object(pairs.into_iter().collect())
+/// Returns the parent JSONPath of `path`, or `None` if `path` is root (`$`).
+pub(crate) fn parent_path(path: &str) -> Option<String> {
+    let segments = parse_json_path(path);
+    if segments.is_empty() {
+        return None;
+    }
+    let mut out = String::from("$");
+    for seg in &segments[..segments.len() - 1] {
+        match seg {
+            PathSegment::Key(k) => out = format_child_path(&out, k),
+            PathSegment::Index(i) => out = format_index_path(&out, *i),
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(|v| sort_json_value(v, mode)).collect()),
-        other => other.clone(),
     }
+    Some(out)
 }
 
-/// Check if every array in the JSON has at most one element.
-pub(crate) fn is_minimal_json_value(v: &Value) -> bool {
-    match v {
-        Value::Object(map) => map.values().all(is_minimal_json_value),
-        Value::Array(arr) => arr.len() <= 1 && arr.iter().all(is_minimal_json_value),
-        _ => true,
-    }
-}
-
-/// Keep field order and only the first array element, preserving leaf values.
-pub(crate) fn to_minimal_json_value(v: &Value) -> Value {
-    match v {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(key, value)| (key.clone(), to_minimal_json_value(value)))
-                .collect(),
-        ),
-        Value::Array(arr) => {
-            Value::Array(arr.first().map(to_minimal_json_value).into_iter().collect())
-        }
-        other => other.clone(),
-    }
-}
-
-/// Keep field order and only the first array element as a structural template.
-pub(crate) fn simplify_json_value(v: &Value) -> Value {
-    match v {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(key, value)| (key.clone(), simplify_json_value(value)))
-                .collect(),
-        ),
-        Value::Array(arr) => {
-            Value::Array(arr.first().map(simplify_json_value).into_iter().collect())
-        }
-        Value::Number(_) => Value::from(0),
-        Value::Bool(_) => Value::Bool(false),
-        Value::String(_) => Value::String(String::new()),
-        Value::Null => Value::Null,
-    }
-}
-
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PathSegment {
     Key(String),
     Index(usize),
@@ -271,25 +195,45 @@ pub(crate) fn parse_json_path(path: &str) -> Vec<PathSegment> {
     while let Some(c) = chars.next() {
         if c == '.' {
             if !cur_str.is_empty() {
-                segments.push(PathSegment::Key(cur_str.clone()));
-                cur_str.clear();
+                segments.push(PathSegment::Key(std::mem::take(&mut cur_str)));
             }
         } else if c == '[' {
             if !cur_str.is_empty() {
-                segments.push(PathSegment::Key(cur_str.clone()));
-                cur_str.clear();
+                segments.push(PathSegment::Key(std::mem::take(&mut cur_str)));
             }
-            let mut idx_str = String::new();
-            while let Some(&ic) = chars.peek() {
-                if ic == ']' {
-                    chars.next();
-                    break;
+            if matches!(chars.peek(), Some('\'') | Some('"')) {
+                let quote = chars.next().unwrap();
+                let mut key = String::new();
+                while let Some(kc) = chars.next() {
+                    if kc == '\\' {
+                        if let Some(escaped) = chars.next() {
+                            key.push(escaped);
+                        }
+                    } else if kc == quote {
+                        break;
+                    } else {
+                        key.push(kc);
+                    }
                 }
-                idx_str.push(ic);
-                chars.next();
-            }
-            if let Ok(idx) = idx_str.parse::<usize>() {
-                segments.push(PathSegment::Index(idx));
+                while let Some(&ic) = chars.peek() {
+                    chars.next();
+                    if ic == ']' {
+                        break;
+                    }
+                }
+                segments.push(PathSegment::Key(key));
+            } else {
+                let mut idx_str = String::new();
+                while let Some(&ic) = chars.peek() {
+                    chars.next();
+                    if ic == ']' {
+                        break;
+                    }
+                    idx_str.push(ic);
+                }
+                if let Ok(idx) = idx_str.parse::<usize>() {
+                    segments.push(PathSegment::Index(idx));
+                }
             }
         } else {
             cur_str.push(c);
@@ -310,45 +254,41 @@ pub(crate) fn value_at_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value
         })
 }
 
+fn parent_value_mut<'a>(
+    root: &'a mut Value,
+    parent_segments: &[PathSegment],
+) -> Option<&'a mut Value> {
+    let mut current = root;
+    for seg in parent_segments {
+        current = match seg {
+            PathSegment::Key(k) => current.as_object_mut()?.get_mut(k)?,
+            PathSegment::Index(idx) => current.as_array_mut()?.get_mut(*idx)?,
+        };
+    }
+    Some(current)
+}
+
 pub(crate) fn update_value_at_path(root: &mut Value, path: &str, new_val: Value) -> bool {
     let segments = parse_json_path(path);
-    if segments.is_empty() {
+    let Some((last, parent_segs)) = segments.split_last() else {
         *root = new_val;
         return true;
-    }
-
-    let mut current = root;
-    for (i, seg) in segments.iter().enumerate() {
-        let is_last = i == segments.len() - 1;
-        match seg {
-            PathSegment::Key(k) => {
-                if let Value::Object(map) = current {
-                    if is_last {
-                        map.insert(k.clone(), new_val);
-                        return true;
-                    } else if let Some(next) = map.get_mut(k) {
-                        current = next;
-                    } else {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
+    };
+    let Some(parent) = parent_value_mut(root, parent_segs) else {
+        return false;
+    };
+    match last {
+        PathSegment::Key(k) => {
+            if let Value::Object(map) = parent {
+                map.insert(k.clone(), new_val);
+                return true;
             }
-            PathSegment::Index(idx) => {
-                if let Value::Array(arr) = current {
-                    if *idx < arr.len() {
-                        if is_last {
-                            arr[*idx] = new_val;
-                            return true;
-                        } else {
-                            current = &mut arr[*idx];
-                        }
-                    } else {
-                        return false;
-                    }
-                } else {
-                    return false;
+        }
+        PathSegment::Index(idx) => {
+            if let Value::Array(arr) = parent {
+                if *idx < arr.len() {
+                    arr[*idx] = new_val;
+                    return true;
                 }
             }
         }
@@ -358,102 +298,200 @@ pub(crate) fn update_value_at_path(root: &mut Value, path: &str, new_val: Value)
 
 pub(crate) fn delete_value_at_path(root: &mut Value, path: &str) -> bool {
     let segments = parse_json_path(path);
-    if segments.is_empty() {
+    let Some((last, parent_segs)) = segments.split_last() else {
         return false;
-    }
-
-    let mut current = root;
-    for (i, seg) in segments.iter().enumerate() {
-        let is_last = i == segments.len() - 1;
-        match seg {
-            PathSegment::Key(k) => {
-                if let Value::Object(map) = current {
-                    if is_last {
-                        return map.remove(k).is_some();
-                    } else if let Some(next) = map.get_mut(k) {
-                        current = next;
-                    } else {
-                        return false;
-                    }
-                } else {
-                    return false;
+    };
+    let Some(parent) = parent_value_mut(root, parent_segs) else {
+        return false;
+    };
+    match last {
+        PathSegment::Key(k) => parent
+            .as_object_mut()
+            .is_some_and(|map| map.remove(k).is_some()),
+        PathSegment::Index(idx) => {
+            if let Value::Array(arr) = parent {
+                if *idx < arr.len() {
+                    arr.remove(*idx);
+                    return true;
                 }
             }
-            PathSegment::Index(idx) => {
-                if let Value::Array(arr) = current {
-                    if *idx < arr.len() {
-                        if is_last {
-                            arr.remove(*idx);
-                            return true;
-                        } else {
-                            current = &mut arr[*idx];
-                        }
-                    } else {
-                        return false;
-                    }
-                } else {
-                    return false;
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tree traversal, search, sorting & pruning
+// ---------------------------------------------------------------------------
+
+fn push_unique(matches: &mut Vec<String>, path: &str) {
+    if matches.last().map(String::as_str) != Some(path) {
+        matches.push(path.to_string());
+    }
+}
+
+pub(crate) fn search_recursive(v: &Value, path: &str, query: &str, matches: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map {
+                let child = format_child_path(path, k);
+                if k.to_lowercase().contains(query) {
+                    push_unique(matches, &child);
                 }
+                search_recursive(val, &child, query, matches);
+            }
+        }
+        Value::Array(arr) => {
+            for (i, val) in arr.iter().enumerate() {
+                let child = format_index_path(path, i);
+                search_recursive(val, &child, query, matches);
+            }
+        }
+        Value::String(s) => {
+            if s.to_lowercase().contains(query) {
+                push_unique(matches, path);
+            }
+        }
+        Value::Number(n) => {
+            if n.to_string().contains(query) {
+                push_unique(matches, path);
+            }
+        }
+        Value::Bool(b) => {
+            let s = if *b { "true" } else { "false" };
+            if s.contains(query) {
+                push_unique(matches, path);
+            }
+        }
+        Value::Null => {
+            if "null".contains(query) {
+                push_unique(matches, path);
             }
         }
     }
-    false
 }
 
-fn unescape_quotes_and_slashes(s: &str) -> String {
+pub(crate) fn collect_all_expandable_paths(v: &Value, path: &str, set: &mut HashSet<String>) {
+    collapse_beyond_depth(v, path, 0, 0, set);
+}
+
+pub(crate) fn collapse_beyond_depth(
+    v: &Value,
+    path: &str,
+    current_depth: usize,
+    target_depth: usize,
+    set: &mut HashSet<String>,
+) {
+    match v {
+        Value::Object(map) => {
+            if current_depth >= target_depth {
+                set.insert(path.to_string());
+            }
+            for (k, v) in map {
+                let child = format_child_path(path, k);
+                collapse_beyond_depth(v, &child, current_depth + 1, target_depth, set);
+            }
+        }
+        Value::Array(arr) => {
+            if current_depth >= target_depth {
+                set.insert(path.to_string());
+            }
+            for (i, v) in arr.iter().enumerate() {
+                let child = format_index_path(path, i);
+                collapse_beyond_depth(v, &child, current_depth + 1, target_depth, set);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn sort_json_value(v: &Value, mode: SortMode) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut pairs: Vec<(String, Value)> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), sort_json_value(v, mode)))
+                .collect();
+            match mode {
+                SortMode::Asc => pairs.sort_by_cached_key(|(k, _)| k.to_lowercase()),
+                SortMode::Desc => {
+                    pairs.sort_by_cached_key(|(k, _)| std::cmp::Reverse(k.to_lowercase()));
+                }
+                SortMode::None => {}
+            }
+            Value::Object(pairs.into_iter().collect())
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(|v| sort_json_value(v, mode)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Check if every array in the JSON has at most one element.
+pub(crate) fn is_minimal_json_value(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => map.values().all(is_minimal_json_value),
+        Value::Array(arr) => arr.len() <= 1 && arr.iter().all(is_minimal_json_value),
+        _ => true,
+    }
+}
+
+fn prune_json_value(v: &Value, clear_leaves: bool) -> Value {
+    match v {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, val)| (k.clone(), prune_json_value(val, clear_leaves)))
+                .collect(),
+        ),
+        Value::Array(arr) => Value::Array(
+            arr.first()
+                .map(|first| prune_json_value(first, clear_leaves))
+                .into_iter()
+                .collect(),
+        ),
+        Value::Number(_) if clear_leaves => Value::from(0),
+        Value::Bool(_) if clear_leaves => Value::Bool(false),
+        Value::String(_) if clear_leaves => Value::String(String::new()),
+        other => other.clone(),
+    }
+}
+
+/// Keep field order and only the first array element, preserving leaf values.
+pub(crate) fn to_minimal_json_value(v: &Value) -> Value {
+    prune_json_value(v, false)
+}
+
+/// Keep field order and only the first array element as a structural template.
+pub(crate) fn simplify_json_value(v: &Value) -> Value {
+    prune_json_value(v, true)
+}
+
+// ---------------------------------------------------------------------------
+// Escaped JSON unescaping
+// ---------------------------------------------------------------------------
+
+fn unescape_str(s: &str, include_ws: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            if let Some(&next) = chars.peek() {
-                match next {
-                    '"' | '\\' | '/' => {
-                        out.push(next);
-                        chars.next();
-                    }
-                    _ => {
-                        out.push('\\');
-                    }
+            match chars.peek().copied() {
+                Some(next @ ('"' | '\\' | '/')) => {
+                    out.push(next);
+                    chars.next();
                 }
-            } else {
-                out.push('\\');
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn unescape_full(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(&next) = chars.peek() {
-                match next {
-                    '"' | '\\' | '/' => {
-                        out.push(next);
-                        chars.next();
-                    }
-                    'n' => {
-                        out.push('\n');
-                        chars.next();
-                    }
-                    'r' => {
-                        out.push('\r');
-                        chars.next();
-                    }
-                    't' => {
-                        out.push('\t');
-                        chars.next();
-                    }
-                    _ => {
-                        out.push('\\');
-                    }
+                Some('n') if include_ws => {
+                    out.push('\n');
+                    chars.next();
                 }
-            } else {
-                out.push('\\');
+                Some('r') if include_ws => {
+                    out.push('\r');
+                    chars.next();
+                }
+                Some('t') if include_ws => {
+                    out.push('\t');
+                    chars.next();
+                }
+                _ => out.push('\\'),
             }
         } else {
             out.push(c);
@@ -485,47 +523,40 @@ pub(crate) fn try_unescape_json(text: &str) -> Option<(Value, String)> {
     }
 
     let mut candidates = Vec::new();
-
-    // 1. Direct unescape of quotes and slashes (handles `{\"a\":1}`)
-    let unescaped_direct = unescape_quotes_and_slashes(trimmed);
-    if unescaped_direct != trimmed {
-        candidates.push(unescaped_direct.clone());
-        let double_unescaped = unescape_quotes_and_slashes(&unescaped_direct);
-        if double_unescaped != unescaped_direct {
-            candidates.push(double_unescaped);
+    let mut push_cand = |s: String| {
+        if !candidates.contains(&s) {
+            candidates.push(s);
         }
+    };
+
+    let unescaped_direct = unescape_str(trimmed, false);
+    if unescaped_direct != trimmed {
+        let double = unescape_str(&unescaped_direct, false);
+        push_cand(unescaped_direct);
+        push_cand(double);
     }
 
-    // 2. If wrapped in outer quotes, strip them first
     let stripped = strip_outer_quotes(trimmed);
     if stripped != trimmed {
-        candidates.push(stripped.to_string());
-        let unescaped_stripped = unescape_quotes_and_slashes(stripped);
-        if unescaped_stripped != stripped {
-            candidates.push(unescaped_stripped.clone());
-            let double_stripped = unescape_quotes_and_slashes(&unescaped_stripped);
-            if double_stripped != unescaped_stripped {
-                candidates.push(double_stripped);
-            }
+        push_cand(stripped.to_string());
+        let unescaped = unescape_str(stripped, false);
+        if unescaped != stripped {
+            let double = unescape_str(&unescaped, false);
+            push_cand(unescaped);
+            push_cand(double);
         }
     }
 
-    // 3. Full unescape including \n, \r, \t
-    let full_unescaped = unescape_full(stripped);
-    if full_unescaped != stripped && !candidates.contains(&full_unescaped) {
-        candidates.push(full_unescaped);
+    let full = unescape_str(stripped, true);
+    if full != stripped {
+        push_cand(full);
     }
 
-    // 4. Try parsing with serde_json's string parser if wrapped as JSON string
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         if let Ok(inner) = serde_json::from_str::<String>(trimmed) {
-            if !candidates.contains(&inner) {
-                candidates.push(inner.clone());
-            }
-            let unescaped_inner = unescape_quotes_and_slashes(&inner);
-            if unescaped_inner != inner && !candidates.contains(&unescaped_inner) {
-                candidates.push(unescaped_inner);
-            }
+            let unescaped_inner = unescape_str(&inner, false);
+            push_cand(inner);
+            push_cand(unescaped_inner);
         }
     }
 
@@ -548,11 +579,21 @@ pub(crate) fn try_unescape_json(text: &str) -> Option<(Value, String)> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// cURL & HTTP request parsing
+// ---------------------------------------------------------------------------
+
 struct ParsedHttpRequest {
     url: String,
     method: String,
     headers: Vec<(String, String)>,
     body: Option<String>,
+}
+
+fn push_header(headers: &mut Vec<(String, String)>, raw: &str) {
+    if let Some((name, value)) = raw.split_once(':') {
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
 }
 
 fn parse_curl_command(args: &[String]) -> Option<ParsedHttpRequest> {
@@ -561,162 +602,86 @@ fn parse_curl_command(args: &[String]) -> Option<ParsedHttpRequest> {
     let mut headers = Vec::new();
     let mut body_parts = Vec::new();
 
-    let mut i = 0;
-    if i < args.len() && (args[i] == "curl" || args[i] == "curl.exe") {
-        i += 1;
-    }
+    let mut i = usize::from(args.first().is_some_and(|a| a == "curl" || a == "curl.exe"));
 
     while i < args.len() {
-        let arg = &args[i];
-        if arg == "-X" || arg == "--request" {
-            if i + 1 < args.len() {
-                method = Some(args[i + 1].to_ascii_uppercase());
+        let arg = args[i].as_str();
+        let next = args.get(i + 1);
+        match arg {
+            "-X" | "--request" if next.is_some() => {
+                method = Some(next.unwrap().to_ascii_uppercase());
                 i += 2;
-                continue;
             }
-        } else if arg.starts_with("-X") && arg.len() > 2 {
-            method = Some(arg[2..].to_ascii_uppercase());
-            i += 1;
-            continue;
-        } else if arg == "-H" || arg == "--header" {
-            if i + 1 < args.len() {
-                let header_str = &args[i + 1];
-                if let Some(colon) = header_str.find(':') {
-                    headers.push((
-                        header_str[..colon].trim().to_string(),
-                        header_str[colon + 1..].trim().to_string(),
-                    ));
-                }
+            "-H" | "--header" if next.is_some() => {
+                push_header(&mut headers, next.unwrap());
                 i += 2;
-                continue;
             }
-        } else if arg.starts_with("--header=") {
-            let header_str = &arg["--header=".len()..];
-            if let Some(colon) = header_str.find(':') {
-                headers.push((
-                    header_str[..colon].trim().to_string(),
-                    header_str[colon + 1..].trim().to_string(),
-                ));
-            }
-            i += 1;
-            continue;
-        } else if arg.starts_with("-H") && arg.len() > 2 {
-            let header_str = &arg[2..];
-            if let Some(colon) = header_str.find(':') {
-                headers.push((
-                    header_str[..colon].trim().to_string(),
-                    header_str[colon + 1..].trim().to_string(),
-                ));
-            }
-            i += 1;
-            continue;
-        } else if arg == "-d"
-            || arg == "--data"
-            || arg == "--data-raw"
-            || arg == "--data-binary"
-            || arg == "--data-ascii"
-            || arg == "--data-urlencode"
-        {
-            if i + 1 < args.len() {
-                body_parts.push(args[i + 1].clone());
+            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii"
+            | "--data-urlencode"
+                if next.is_some() =>
+            {
+                body_parts.push(next.unwrap().clone());
                 i += 2;
-                continue;
             }
-        } else if arg.starts_with("--data=") || arg.starts_with("--data-raw=") {
-            let prefix = if arg.starts_with("--data=") {
-                "--data="
-            } else {
-                "--data-raw="
-            };
-            body_parts.push(arg[prefix.len()..].to_string());
-            i += 1;
-            continue;
-        } else if arg.starts_with("-d") && arg.len() > 2 {
-            body_parts.push(arg[2..].to_string());
-            i += 1;
-            continue;
-        } else if arg == "-A" || arg == "--user-agent" {
-            if i + 1 < args.len() {
-                headers.push(("User-Agent".to_string(), args[i + 1].clone()));
+            "-A" | "--user-agent" if next.is_some() => {
+                headers.push(("User-Agent".to_string(), next.unwrap().clone()));
                 i += 2;
-                continue;
             }
-        } else if arg == "-u" || arg == "--user" {
-            if i + 1 < args.len() {
+            "-u" | "--user" if next.is_some() => {
                 use base64::Engine as _;
-                let encoded = base64::prelude::BASE64_STANDARD.encode(&args[i + 1]);
-                headers.push(("Authorization".to_string(), format!("Basic {}", encoded)));
+                let encoded = base64::prelude::BASE64_STANDARD.encode(next.unwrap());
+                headers.push(("Authorization".to_string(), format!("Basic {encoded}")));
                 i += 2;
-                continue;
             }
-        } else if arg == "-b" || arg == "--cookie" {
-            if i + 1 < args.len() {
-                headers.push(("Cookie".to_string(), args[i + 1].clone()));
+            "-b" | "--cookie" if next.is_some() => {
+                headers.push(("Cookie".to_string(), next.unwrap().clone()));
                 i += 2;
-                continue;
             }
-        } else if arg == "--url" {
-            if i + 1 < args.len() {
-                url = Some(args[i + 1].clone());
+            "--url" if next.is_some() => {
+                url = Some(next.unwrap().clone());
                 i += 2;
-                continue;
             }
-        } else if arg.starts_with("--url=") {
-            url = Some(arg["--url=".len()..].to_string());
-            i += 1;
-            continue;
-        } else if matches!(
-            arg.as_str(),
-            "-o" | "--output"
-                | "-m"
-                | "--max-time"
-                | "--connect-timeout"
-                | "--retry"
-                | "-e"
-                | "--referer"
-                | "--cacert"
-                | "--cert"
-                | "--key"
-                | "-x"
-                | "--proxy"
-        ) {
-            i += 2;
-            continue;
-        } else if arg.starts_with('-') {
-            i += 1;
-            continue;
-        } else {
-            // Positional argument: URL
-            if url.is_none() {
-                url = Some(arg.clone());
+            "-o" | "--output" | "-m" | "--max-time" | "--connect-timeout" | "--retry" | "-e"
+            | "--referer" | "--cacert" | "--cert" | "--key" | "-x" | "--proxy" => {
+                i += 2;
             }
-            i += 1;
-            continue;
+            _ => {
+                if let Some(m) = arg.strip_prefix("-X").filter(|s| !s.is_empty()) {
+                    method = Some(m.to_ascii_uppercase());
+                } else if let Some(h) = arg
+                    .strip_prefix("--header=")
+                    .or_else(|| arg.strip_prefix("-H").filter(|s| !s.is_empty()))
+                {
+                    push_header(&mut headers, h);
+                } else if let Some(d) = arg
+                    .strip_prefix("--data=")
+                    .or_else(|| arg.strip_prefix("--data-raw="))
+                    .or_else(|| arg.strip_prefix("-d").filter(|s| !s.is_empty()))
+                {
+                    body_parts.push(d.to_string());
+                } else if let Some(u) = arg.strip_prefix("--url=") {
+                    url = Some(u.to_string());
+                } else if !arg.starts_with('-') && url.is_none() {
+                    url = Some(arg.to_string());
+                }
+                i += 1;
+            }
         }
-        i += 1;
     }
 
     let mut url = url?;
     if !url.starts_with("http://") && !url.starts_with("https://") {
-        url = format!("http://{}", url);
+        url = format!("http://{url}");
     }
 
-    let final_method = match method {
-        Some(m) => m,
-        None => {
-            if !body_parts.is_empty() {
-                "POST".to_string()
-            } else {
-                "GET".to_string()
-            }
+    let final_method = method.unwrap_or_else(|| {
+        if body_parts.is_empty() {
+            "GET".to_string()
+        } else {
+            "POST".to_string()
         }
-    };
-
-    let body = if !body_parts.is_empty() {
-        Some(body_parts.join("&"))
-    } else {
-        None
-    };
+    });
+    let body = (!body_parts.is_empty()).then(|| body_parts.join("&"));
 
     Some(ParsedHttpRequest {
         url,
@@ -729,9 +694,7 @@ fn parse_curl_command(args: &[String]) -> Option<ParsedHttpRequest> {
 fn parse_http_url(text: &str) -> Option<ParsedHttpRequest> {
     let trimmed = text.trim();
     if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-        && !trimmed.contains('\n')
-        && !trimmed.contains('\r')
-        && !trimmed.contains(' ')
+        && !trimmed.contains(['\n', '\r', ' '])
     {
         return Some(ParsedHttpRequest {
             url: trimmed.to_string(),
@@ -742,19 +705,19 @@ fn parse_http_url(text: &str) -> Option<ParsedHttpRequest> {
     }
 
     let mut parts = trimmed.split_whitespace();
-    if let (Some(m), Some(u)) = (parts.next(), parts.next()) {
-        if parts.next().is_none() {
-            let m_upper = m.to_ascii_uppercase();
-            if matches!(m_upper.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD")
-                && (u.starts_with("http://") || u.starts_with("https://"))
-            {
-                return Some(ParsedHttpRequest {
-                    url: u.to_string(),
-                    method: m_upper,
-                    headers: Vec::new(),
-                    body: None,
-                });
-            }
+    if let (Some(m), Some(u), None) = (parts.next(), parts.next(), parts.next()) {
+        let m_upper = m.to_ascii_uppercase();
+        if matches!(
+            m_upper.as_str(),
+            "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD"
+        ) && (u.starts_with("http://") || u.starts_with("https://"))
+        {
+            return Some(ParsedHttpRequest {
+                url: u.to_string(),
+                method: m_upper,
+                headers: Vec::new(),
+                body: None,
+            });
         }
     }
 
@@ -766,7 +729,12 @@ pub(crate) fn is_json_content_type(ct: Option<&str>) -> bool {
     let Some(ct) = ct else {
         return false;
     };
-    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     mime == "application/json"
         || mime == "text/json"
         || mime == "text/x-json"
@@ -784,27 +752,7 @@ pub(crate) fn is_request_candidate(text: &str) -> bool {
     {
         return true;
     }
-    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-        && !trimmed.contains('\n')
-        && !trimmed.contains('\r')
-        && !trimmed.contains(' ')
-    {
-        return true;
-    }
-    if trimmed.starts_with("GET ")
-        || trimmed.starts_with("POST ")
-        || trimmed.starts_with("PUT ")
-        || trimmed.starts_with("DELETE ")
-        || trimmed.starts_with("PATCH ")
-    {
-        let mut parts = trimmed.split_whitespace();
-        if let (Some(_), Some(u)) = (parts.next(), parts.next()) {
-            if (u.starts_with("http://") || u.starts_with("https://")) && parts.next().is_none() {
-                return true;
-            }
-        }
-    }
-    false
+    parse_http_url(trimmed).is_some()
 }
 
 /// Try parsing text as a curl command or HTTP request, execute it, and return JSON if response Content-Type is JSON.
@@ -813,14 +761,8 @@ pub(crate) fn try_request_json(text: &str) -> Option<(Value, String)> {
     let req = if trimmed.starts_with("curl") {
         let args = shlex::split(trimmed)?;
         parse_curl_command(&args)?
-    } else if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("GET ")
-        || trimmed.starts_with("POST ")
-    {
-        parse_http_url(trimmed)?
     } else {
-        return None;
+        parse_http_url(trimmed)?
     };
 
     let mut ureq_builder = match req.method.as_str() {
@@ -848,17 +790,17 @@ pub(crate) fn try_request_json(text: &str) -> Option<(Value, String)> {
     if !has_accept {
         ureq_builder = ureq_builder.set("Accept", "application/json, */*;q=0.8");
     }
-    if !has_content_type && req.body.is_some() {
+    if !has_content_type {
         if let Some(body) = &req.body {
             let b_trim = body.trim();
-            if (b_trim.starts_with('{') && b_trim.ends_with('}'))
+            let ct = if (b_trim.starts_with('{') && b_trim.ends_with('}'))
                 || (b_trim.starts_with('[') && b_trim.ends_with(']'))
             {
-                ureq_builder = ureq_builder.set("Content-Type", "application/json");
+                "application/json"
             } else {
-                ureq_builder =
-                    ureq_builder.set("Content-Type", "application/x-www-form-urlencoded");
-            }
+                "application/x-www-form-urlencoded"
+            };
+            ureq_builder = ureq_builder.set("Content-Type", ct);
         }
     }
 
@@ -874,9 +816,7 @@ pub(crate) fn try_request_json(text: &str) -> Option<(Value, String)> {
         Err(_) => return None,
     };
 
-    // Recognize response contentType. If not JSON format, directly fail.
-    let ct = response.header("Content-Type");
-    if !is_json_content_type(ct) {
+    if !is_json_content_type(response.header("Content-Type")) {
         return None;
     }
 
@@ -904,7 +844,7 @@ mod tests {
         assert_eq!(Indentation::from_spaces(4), Indentation::Four);
         assert_eq!(Indentation::from_spaces(6), Indentation::Six);
         assert_eq!(Indentation::from_spaces(8), Indentation::Eight);
-        assert_eq!(Indentation::from_spaces(99), Indentation::Two); // fallback
+        assert_eq!(Indentation::from_spaces(99), Indentation::Two);
 
         assert_eq!(
             Indentation::ALL,
@@ -919,43 +859,78 @@ mod tests {
 
     #[test]
     fn test_to_pretty_json_indentation() {
-        let val = serde_json::json!({
-            "key": "value"
-        });
-
-        let json_2 = to_pretty_json(&val, Indentation::Two).unwrap();
-        assert_eq!(json_2, "{\n  \"key\": \"value\"\n}");
-
-        let json_4 = to_pretty_json(&val, Indentation::Four).unwrap();
-        assert_eq!(json_4, "{\n    \"key\": \"value\"\n}");
-
-        let json_8 = to_pretty_json(&val, Indentation::Eight).unwrap();
-        assert_eq!(json_8, "{\n        \"key\": \"value\"\n}");
+        let val = serde_json::json!({ "key": "value" });
+        assert_eq!(
+            to_pretty_json(&val, Indentation::Two).unwrap(),
+            "{\n  \"key\": \"value\"\n}"
+        );
+        assert_eq!(
+            to_pretty_json(&val, Indentation::Four).unwrap(),
+            "{\n    \"key\": \"value\"\n}"
+        );
+        assert_eq!(
+            to_pretty_json(&val, Indentation::Eight).unwrap(),
+            "{\n        \"key\": \"value\"\n}"
+        );
     }
 
     #[test]
     fn test_collapse_beyond_depth_for_node_card() {
         let val = serde_json::json!({
             "name": "Alice",
-            "profile": {
-                "bio": "coder",
-                "address": {
-                    "city": "Paris"
-                }
-            },
+            "profile": { "bio": "coder", "address": { "city": "Paris" } },
             "tags": ["rust", "json"]
         });
 
         let mut collapsed = HashSet::new();
         collapse_beyond_depth(&val, "$.user", 0, 2, &mut collapsed);
 
-        // Root is depth 0 -> NOT collapsed (expanded)
         assert!(!collapsed.contains("$.user"));
-        // First child level nodes are depth 1 -> NOT collapsed (expanded by default)
         assert!(!collapsed.contains("$.user.profile"));
         assert!(!collapsed.contains("$.user.tags"));
-        // Second child level nodes (and beyond) are depth 2+ -> COLLAPSED
         assert!(collapsed.contains("$.user.profile.address"));
     }
-}
 
+    #[test]
+    fn test_special_key_json_path_round_trip() {
+        let mut val = serde_json::json!({
+            "a.b": { "c[0]": 42, "$schema": "v1", "it's": "ok" }
+        });
+        let p_ab = format_child_path("$", "a.b");
+        let p_c0 = format_child_path(&p_ab, "c[0]");
+        let p_schema = format_child_path(&p_ab, "$schema");
+        let p_quote = format_child_path(&p_ab, "it's");
+
+        assert_eq!(value_at_path(&val, &p_c0), Some(&serde_json::json!(42)));
+        assert_eq!(
+            value_at_path(&val, &p_schema),
+            Some(&serde_json::json!("v1"))
+        );
+        assert_eq!(
+            value_at_path(&val, &p_quote),
+            Some(&serde_json::json!("ok"))
+        );
+        assert_eq!(parent_path(&p_c0), Some(p_ab.clone()));
+        assert!(update_value_at_path(&mut val, &p_c0, serde_json::json!(99)));
+        assert_eq!(value_at_path(&val, &p_c0), Some(&serde_json::json!(99)));
+        assert!(delete_value_at_path(&mut val, &p_quote));
+        assert_eq!(value_at_path(&val, &p_quote), None);
+    }
+
+    #[test]
+    fn test_is_path_descendant_prevents_prefix_collision() {
+        assert!(is_path_descendant("$.a", "$.a"));
+        assert!(is_path_descendant("$.a.b", "$.a"));
+        assert!(is_path_descendant("$.a[0]", "$.a"));
+        assert!(!is_path_descendant("$.ab", "$.a"));
+        assert!(!is_path_descendant("$.address.city", "$.a"));
+    }
+
+    #[test]
+    fn test_search_recursive_deduplicates_key_and_value_match() {
+        let val = serde_json::json!({ "token": "my_token" });
+        let mut matches = Vec::new();
+        search_recursive(&val, "$", "token", &mut matches);
+        assert_eq!(matches, vec!["$.token".to_string()]);
+    }
+}

@@ -96,8 +96,24 @@ impl Action {
 
     fn default_shortcut(self) -> Option<Shortcut> {
         use egui::Key;
-        let cmd = |key| Some(Shortcut { cmd: true, shift: false, alt: false, ctrl: false, key });
-        let cmd_shift = |key| Some(Shortcut { cmd: true, shift: true, alt: false, ctrl: false, key });
+        let cmd = |key| {
+            Some(Shortcut {
+                cmd: true,
+                shift: false,
+                alt: false,
+                ctrl: false,
+                key,
+            })
+        };
+        let cmd_shift = |key| {
+            Some(Shortcut {
+                cmd: true,
+                shift: true,
+                alt: false,
+                ctrl: false,
+                key,
+            })
+        };
         match self {
             Action::ToggleSidebar => cmd(Key::S),
             Action::NewTab => cmd(Key::T),
@@ -224,7 +240,11 @@ impl Shortcut {
             keys.push(rest);
             keys
         } else {
-            self.label().split('+').filter(|k| !k.is_empty()).map(str::to_string).collect()
+            self.label()
+                .split('+')
+                .filter(|k| !k.is_empty())
+                .map(str::to_string)
+                .collect()
         }
     }
 
@@ -247,7 +267,13 @@ impl Shortcut {
     }
 
     fn from_code(code: &str) -> Option<Self> {
-        let mut s = Shortcut { cmd: false, shift: false, alt: false, ctrl: false, key: egui::Key::A };
+        let mut s = Shortcut {
+            cmd: false,
+            shift: false,
+            alt: false,
+            ctrl: false,
+            key: egui::Key::A,
+        };
         let mut key = None;
         // The key name is the last part; it may itself be "+" written as "Plus".
         for part in code.split('+') {
@@ -272,7 +298,10 @@ pub(crate) struct Keymap {
 impl Default for Keymap {
     fn default() -> Self {
         Self {
-            bindings: Action::ALL.iter().map(|&a| (a, a.default_shortcut())).collect(),
+            bindings: Action::ALL
+                .iter()
+                .map(|&a| (a, a.default_shortcut()))
+                .collect(),
         }
     }
 }
@@ -298,7 +327,9 @@ impl Keymap {
     }
 
     pub(crate) fn is_default(&self) -> bool {
-        Action::ALL.iter().all(|&a| self.get(a) == a.default_shortcut())
+        Action::ALL
+            .iter()
+            .all(|&a| self.get(a) == a.default_shortcut())
     }
 
     pub(crate) fn to_json(&self) -> Value {
@@ -342,11 +373,20 @@ impl Keymap {
                 if found.is_some() {
                     return true;
                 }
-                let egui::Event::Key { key, pressed: true, modifiers, .. } = event else {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
                     return true;
                 };
                 let pressed = Shortcut::from_event(*key, *modifiers);
-                let action = Action::ALL.iter().copied().find(|&a| self.get(a) == Some(pressed));
+                let action = Action::ALL
+                    .iter()
+                    .copied()
+                    .find(|&a| self.get(a) == Some(pressed));
                 found = action;
                 action.is_none()
             });
@@ -374,7 +414,13 @@ pub(crate) fn record_key(ctx: &egui::Context) -> Option<Recorded> {
             if result.is_some() {
                 return true;
             }
-            let egui::Event::Key { key, pressed: true, modifiers, .. } = event else {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
                 return true;
             };
             let plain = !modifiers.command && !modifiers.ctrl && !modifiers.alt && !modifiers.shift;
@@ -414,7 +460,16 @@ mod tests {
     #[test]
     fn saved_keymap_round_trips() {
         let mut keymap = Keymap::default();
-        keymap.set(Action::Clear, Some(Shortcut { cmd: true, shift: true, alt: false, ctrl: false, key: egui::Key::Backspace }));
+        keymap.set(
+            Action::Clear,
+            Some(Shortcut {
+                cmd: true,
+                shift: true,
+                alt: false,
+                ctrl: false,
+                key: egui::Key::Backspace,
+            }),
+        );
         keymap.set(Action::NewTab, None);
         let restored = Keymap::from_json(&keymap.to_json());
         for &a in &Action::ALL {
@@ -434,7 +489,10 @@ mod tests {
     #[test]
     fn equals_and_plus_are_the_same_key() {
         let a = Shortcut::from_event(egui::Key::Equals, egui::Modifiers::COMMAND);
-        let b = Shortcut::from_event(egui::Key::Plus, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+        let b = Shortcut::from_event(
+            egui::Key::Plus,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        );
         assert_eq!(a, b);
         assert_eq!(Some(a), Action::ExpandAll.default_shortcut());
     }
@@ -442,7 +500,9 @@ mod tests {
     #[test]
     fn settings_shortcut_defaults_to_command_comma() {
         let keymap = Keymap::default();
-        let sc = keymap.get(Action::Settings).expect("Settings default shortcut");
+        let sc = keymap
+            .get(Action::Settings)
+            .expect("Settings default shortcut");
         assert!(sc.cmd);
         assert!(!sc.shift && !sc.alt && !sc.ctrl);
         assert_eq!(sc.key, egui::Key::Comma);
