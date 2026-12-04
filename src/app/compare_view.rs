@@ -5,7 +5,7 @@ use crate::compare::{Comparison, DiffMode, JsonDiffEntry, JsonDiffKind};
 use crate::i18n::tr;
 use crate::icons::{draw_lucide_icon, LucideIcon};
 use crate::theme::{ThemeColors, UiColors};
-use crate::widgets::{mini_icon_button, segmented};
+use crate::widgets::{draw_button_bg, mini_icon_button, toolbar_separator};
 
 use super::editor::editor_row_height;
 use super::{draw_card, split_cards, window_drag_area, JsonViewerApp};
@@ -113,8 +113,8 @@ impl JsonViewerApp {
             }
         }
 
-        // Right-side diff mode toggle, hunk navigation, and summary pill (after releasing `comparison.right`).
-        let right_edge = right_card.right();
+        // Right-side flat toolbar controls matching IJson's borderless icon bar.
+        let right_edge = right_card.right() - 2.0;
         let mut right_ctrl = ui.new_child(
             egui::UiBuilder::default()
                 .id_salt(("compare_controls", comparison.right.id))
@@ -124,34 +124,36 @@ impl JsonViewerApp {
                 ))
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
-        right_ctrl.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+        right_ctrl.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
 
-        let mode_idx = usize::from(comparison.mode == DiffMode::Structured);
-        if let Some(idx) = segmented(&mut right_ctrl, &["Text Diff", "JSON Diff"], mode_idx) {
-            comparison.mode = if idx == 0 {
-                DiffMode::Text
-            } else {
-                DiffMode::Structured
+        // 1. Native 26x24 borderless icon toggle for Structured JSON Diff (matches btn_sort / btn_mode).
+        if btn_structured_diff(&mut right_ctrl, comparison.mode == DiffMode::Structured).clicked() {
+            comparison.mode = match comparison.mode {
+                DiffMode::Text => DiffMode::Structured,
+                DiffMode::Structured => DiffMode::Text,
             };
         }
 
+        // 2. Inline borderless hunk prev/next navigation (only when Myers diff has hunks).
         if comparison.mode == DiffMode::Text && !comparison.hunks.is_empty() {
+            toolbar_separator(&mut right_ctrl);
             if mini_icon_button(&mut right_ctrl, LucideIcon::ChevronDown, "Next diff").clicked() {
                 jump_hunk = comparison.step_hunk(true);
             }
             if mini_icon_button(&mut right_ctrl, LucideIcon::ChevronUp, "Previous diff").clicked() {
                 jump_hunk = comparison.step_hunk(false);
             }
+            right_ctrl.add_space(2.0);
             let count_text = format!("{}/{}", comparison.current_hunk + 1, comparison.hunks.len());
-            right_ctrl.label(
-                egui::RichText::new(count_text)
-                    .size(11.0)
-                    .monospace()
-                    .color(p.muted),
-            );
+            right_ctrl.label(egui::RichText::new(count_text).size(11.5).color(p.muted));
         }
 
-        draw_diff_summary_pill(&mut right_ctrl, &comparison, p);
+        // 3. Quiet borderless inline diff status.
+        if !comparison.right.input.trim().is_empty() {
+            toolbar_separator(&mut right_ctrl);
+            draw_diff_summary_inline(&mut right_ctrl, &comparison, p);
+        }
+
         let drag_right = right_ctrl.min_rect().left() - 4.0;
         if drag_right > right_empty_left + 8.0 {
             let drag_rect = egui::Rect::from_min_max(
@@ -252,46 +254,87 @@ impl JsonViewerApp {
     }
 }
 
-fn draw_diff_summary_pill(ui: &mut egui::Ui, cmp: &Comparison, p: UiColors) {
-    if cmp.right.input.trim().is_empty() {
+/// Minimal 26x24 borderless toolbar toggle (subtle neutral fill + accent icon when active).
+fn btn_structured_diff(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let p = UiColors::current(ui);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), egui::Sense::click());
+    if active {
+        let bg = if resp.hovered() { p.pressed } else { p.hover };
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(5), bg);
+    } else {
+        draw_button_bg(ui, rect, &resp);
+    }
+    let color = if active {
+        p.blue
+    } else if resp.hovered() {
+        p.strong
+    } else {
+        p.text
+    };
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(14.5, 14.5));
+    draw_lucide_icon(ui.painter(), icon_rect, LucideIcon::Braces, color);
+    let tip = if active {
+        tr(ui.ctx(), "JSON Diff")
+    } else {
+        tr(ui.ctx(), "Text Diff")
+    };
+    resp.on_hover_text(tip)
+}
+
+/// Quiet, borderless inline diff status aligned directly in the toolbar.
+/// Only displays non-zero diff counts to avoid visual noise like `+0 -0`.
+fn draw_diff_summary_inline(ui: &mut egui::Ui, cmp: &Comparison, p: UiColors) {
+    let dark = ui.visuals().dark_mode;
+    let green = if dark {
+        egui::Color32::from_rgb(74, 222, 128)
+    } else {
+        egui::Color32::from_rgb(22, 163, 74)
+    };
+    let is_clean = match cmp.mode {
+        DiffMode::Text => cmp.removed.is_empty() && cmp.added.is_empty(),
+        DiffMode::Structured => cmp.json_diffs.is_empty(),
+    };
+
+    if is_clean {
+        let label = match cmp.mode {
+            DiffMode::Text => tr(ui.ctx(), "Identical"),
+            DiffMode::Structured => tr(ui.ctx(), "No semantic differences"),
+        };
+        ui.label(egui::RichText::new(label).size(11.5).color(p.muted));
+        let (ic_rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+        draw_lucide_icon(ui.painter(), ic_rect, LucideIcon::Check, green);
         return;
     }
-    let (text, fg) = match cmp.mode {
+
+    // Parent layout is right-to-left, so emit non-zero counts in reverse visual order.
+    let mut items: Vec<(String, egui::Color32)> = Vec::with_capacity(3);
+    match cmp.mode {
         DiffMode::Text => {
-            if cmp.removed.is_empty() && cmp.added.is_empty() {
-                (format!("✓ {}", tr(ui.ctx(), "Identical")), p.blue)
-            } else {
-                (
-                    format!("+{} / -{}", cmp.added.len(), cmp.removed.len()),
-                    p.strong,
-                )
+            if !cmp.removed.is_empty() {
+                items.push((format!("-{}", cmp.removed.len()), p.danger));
+            }
+            if !cmp.added.is_empty() {
+                items.push((format!("+{}", cmp.added.len()), green));
             }
         }
         DiffMode::Structured => {
-            if cmp.json_diffs.is_empty() {
-                (
-                    format!("✓ {}", tr(ui.ctx(), "No semantic differences")),
-                    p.blue,
-                )
-            } else {
-                (
-                    format!(
-                        "+{} -{} ~{}",
-                        cmp.json_added, cmp.json_removed, cmp.json_modified
-                    ),
-                    p.strong,
-                )
+            if cmp.json_modified > 0 {
+                items.push((format!("~{}", cmp.json_modified), p.amber));
+            }
+            if cmp.json_removed > 0 {
+                items.push((format!("-{}", cmp.json_removed), p.danger));
+            }
+            if cmp.json_added > 0 {
+                items.push((format!("+{}", cmp.json_added), green));
             }
         }
-    };
-    egui::Frame::default()
-        .fill(p.subtle)
-        .stroke(egui::Stroke::new(1.0, p.border))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).monospace().color(fg));
-        });
+    }
+    for (idx, (text, color)) in items.into_iter().enumerate() {
+        if idx > 0 {
+            ui.add_space(4.0);
+        }
+        ui.label(egui::RichText::new(text).size(11.5).color(color));
+    }
 }
 
 fn apply_synced_scroll(
